@@ -1,3 +1,7 @@
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("bam.consensus.tests")]
+
 namespace Bam.Consensus;
 
 /// <summary>
