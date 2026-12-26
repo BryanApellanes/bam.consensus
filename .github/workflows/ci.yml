@@ -1,0 +1,19 @@
+name: CI
+
+# Builds bam.consensus against the sibling commits bamtk records and runs its tests with bamtk's shared
+# framework-test workflow (bamtk#168). It pins its actions, fetches only the siblings the build references, and fails
+# a test run whose summary is missing, reports a failure or reports no passing test. GitHub-hosted runners only:
+# bam.consensus is public, so a fork's pull request must never reach a self-hosted runner.
+
+on:
+  pull_request:
+    branches: [bam_consensus]
+  push:
+    branches: [bam_consensus]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: BryanApellanes/bamtk/.github/workflows/framework-test.yml@bamtk
