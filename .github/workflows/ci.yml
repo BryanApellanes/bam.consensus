@@ -1,0 +1,56 @@
+# Builds bam.consensus inside a bamtk checkout and runs its unit tests. Like bam.maui's workflows, it checks bamtk out,
+# puts this repository at submodules/bam.consensus and initializes only the framework submodules the projects here
+# reference (build/init-framework.sh). Public repository, so GitHub-hosted runners.
+name: ci
+
+on:
+  push:
+    branches: [ "bam_consensus" ]
+  pull_request:
+    branches: [ "bam_consensus" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out bamtk
+        uses: actions/checkout@v4
+        with:
+          repository: BryanApellanes/bamtk
+          ref: bamtk
+          path: bamtk
+          submodules: false
+
+      - name: Check out bam.consensus
+        uses: actions/checkout@v4
+        with:
+          path: bamtk/submodules/bam.consensus
+
+      - name: Check out the framework submodules it references
+        working-directory: bamtk
+        run: bash submodules/bam.consensus/build/init-framework.sh --depth 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build
+        working-directory: bamtk/submodules/bam.consensus
+        run: dotnet build bam.consensus.tests/bam.consensus.tests.csproj -c Debug -nologo
+
+      - name: Unit tests
+        working-directory: bamtk/submodules/bam.consensus
+        run: |
+          out=$(find "$HOME/.bam/build" bam.consensus.tests/bin -name bam.consensus.tests.dll -path '*Debug*' 2>/dev/null | head -1)
+          [ -n "$out" ] || { echo "::error::couldn't find the built bam.consensus.tests.dll"; exit 1; }
+          echo "running $out"
+          dotnet "$out" --ut
