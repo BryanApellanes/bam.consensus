@@ -4,14 +4,16 @@ namespace Bam.Consensus.Tests.Unit;
 
 /// <summary>
 /// A network between rings in one process. Every message, and every answer, is queued and delivered when the test
-/// steps the network, so a run is deterministic for its seed. Messages can be dropped, repeated, delayed, or cut off
-/// between partitions.
+/// steps the network. Messages can be dropped, repeated, delayed, or cut off between partitions. A node may send from
+/// a pool thread when its lock was busy, so the queue and its random source are locked; the seed fixes the network's
+/// choices, but not the order in which threads reach it.
 /// </summary>
 internal sealed class SimulatedNetwork
 {
     private readonly Random _random;
     private readonly Dictionary<RaftNodeIdentifier, RaftRing> _rings = new Dictionary<RaftNodeIdentifier, RaftRing>();
     private readonly List<Delivery> _queue = new List<Delivery>();
+    private readonly object _sync = new object();
     private HashSet<RaftNodeIdentifier>? _sideA;
     private int _now;
 
@@ -26,7 +28,9 @@ internal sealed class SimulatedNetwork
 
     public int MaximumDelaySteps { get; set; }
 
-    public int Delivered { get; private set; }
+    private int _delivered;
+
+    public int Delivered => Volatile.Read(ref _delivered);
 
     public int Repeated { get; private set; }
 
@@ -49,13 +53,20 @@ internal sealed class SimulatedNetwork
 
     public void Step()
     {
-        List<Delivery> due = _queue.Where(delivery => delivery.Due <= _now).ToList();
-        _queue.RemoveAll(delivery => delivery.Due <= _now);
+        List<Delivery> due;
+        lock (_sync)
+        {
+            due = _queue.Where(delivery => delivery.Due <= _now).ToList();
+            _queue.RemoveAll(delivery => delivery.Due <= _now);
+        }
         foreach (Delivery delivery in due)
         {
             delivery.Run().GetAwaiter().GetResult();
         }
-        _now++;
+        lock (_sync)
+        {
+            _now++;
+        }
     }
 
     private bool CanReach(RaftNodeIdentifier from, RaftNodeIdentifier to)
@@ -63,26 +74,33 @@ internal sealed class SimulatedNetwork
 
     private void Send(RaftNodeIdentifier from, RaftNodeIdentifier to, Func<Task> deliver, Action lost)
     {
-        if (_random.NextDouble() < DropRate)
+        bool dropped;
+        lock (_sync)
+        {
+            dropped = _random.NextDouble() < DropRate;
+            if (!dropped)
+            {
+                int copies = _random.NextDouble() < RepeatRate ? 2 : 1;
+                Repeated += copies - 1;
+                for (int copy = 0; copy < copies; copy++)
+                {
+                    int due = _now + (MaximumDelaySteps == 0 ? 0 : _random.Next(0, MaximumDelaySteps + 1));
+                    _queue.Add(new Delivery(due, async () =>
+                    {
+                        if (!CanReach(from, to))
+                        {
+                            lost();
+                            return;
+                        }
+                        Interlocked.Increment(ref _delivered);
+                        await deliver().ConfigureAwait(false);
+                    }));
+                }
+            }
+        }
+        if (dropped)
         {
             lost();
-            return;
-        }
-        int copies = _random.NextDouble() < RepeatRate ? 2 : 1;
-        Repeated += copies - 1;
-        for (int copy = 0; copy < copies; copy++)
-        {
-            int due = _now + (MaximumDelaySteps == 0 ? 0 : _random.Next(0, MaximumDelaySteps + 1));
-            _queue.Add(new Delivery(due, async () =>
-            {
-                if (!CanReach(from, to))
-                {
-                    lost();
-                    return;
-                }
-                Delivered++;
-                await deliver().ConfigureAwait(false);
-            }));
         }
     }
 
@@ -280,8 +298,15 @@ internal sealed class SimulatedCluster : IDisposable
                 Step();
                 continue;
             }
+            long index = leader.Log.LastIndex + 1;
             Task<RaftProposalResult> proposal = leader.ProposeAsync(Encoding.UTF8.GetBytes(payload));
-            RunUntil(() => proposal.IsCompleted, deadline - Steps);
+            // Steps settle the network and the apply workers, but the proposer resumes on the thread pool: once the
+            // leader has applied the entry, or the proposal is over, wait for it by wall clock rather than by steps.
+            RunUntil(() => proposal.IsCompleted || leader.LastApplied >= index || leader.NodeState != RaftNodeState.Leader, deadline - Steps);
+            if (!proposal.Wait(TimeSpan.FromSeconds(5)))
+            {
+                RunUntil(() => proposal.IsCompleted, deadline - Steps);
+            }
             if (!proposal.IsCompleted)
             {
                 break;

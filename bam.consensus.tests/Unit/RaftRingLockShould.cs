@@ -21,8 +21,9 @@ public class RaftRingLockShould : UnitTestMenuContainer
             RecordingState state = new RecordingState();
             RaftRing ring = LoneRing(admission, state);
             TickUntil(ring, () => ring.NodeState == RaftNodeState.Leader);
+            Settle(ring);
             Task<RaftProposalResult> proposal = ring.ProposeAsync(Bytes("wait-1"));
-            bool proposalWaited = !proposal.IsCompleted;
+            bool proposalWaited = admission.WaitUntilStarted(Patience) && !proposal.IsCompleted;
             Task<RaftVoteResponse> vote = ring.ReceiveVoteRequestAsync(new RaftVoteRequest(ring.CurrentTerm + 1, B, 99, 99));
             bool answered = vote.Wait(Patience);
             admission.Release();
@@ -50,14 +51,15 @@ public class RaftRingLockShould : UnitTestMenuContainer
             RaftRing ring = LoneRing(admission, new RecordingState());
             TickUntil(ring, () => ring.NodeState == RaftNodeState.Leader);
             Task<RaftProposalResult> proposal = ring.ProposeAsync(Bytes("wait-forever"));
+            bool started = admission.WaitUntilStarted(Patience);
             bool stopped = ring.DisposeAsync().AsTask().Wait(Patience);
             bool completed = proposal.Wait(Patience);
-            return new StopOutcome(stopped, admission.Cancelled, completed ? proposal.Result : null);
+            return new StopOutcome(started && stopped, admission.Cancelled, completed ? proposal.Result : null);
         })
         .TheTest
         .ShouldPass<StopOutcome>((because, outcome) =>
         {
-            because.ItsTrue("stopping doesn't wait for the check", outcome.Stopped);
+            because.ItsTrue("the check started, and stopping doesn't wait for it", outcome.Stopped);
             because.ItsTrue("the check is cancelled", outcome.Cancelled);
             because.ItsTrue($"the proposal is reported lost ({outcome.Result})", outcome.Result is RaftProposalResult.Lost);
         })
@@ -76,7 +78,9 @@ public class RaftRingLockShould : UnitTestMenuContainer
             TickUntil(ring, () => b.Votes.Count == 1);
             b.Votes[0].Answer.SetResult(new RaftVoteResponse(1, true));
             Task<bool> proposer = ProposeThenCallAsync(ring);
+            Settle(ring);
             b.Appends[0].Answer.SetResult(new RaftAppendResponse(1, true, 1));
+            Settle(ring);
             b.Appends[1].Answer.SetResult(new RaftAppendResponse(1, true, 2));
             bool finished = proposer.Wait(Patience + Patience);
             return finished && proposer.Result;

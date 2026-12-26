@@ -42,7 +42,8 @@ public enum RaftFaultStage
     Apply,
 
     /// <summary>A follower reported a log shorter than entries it had already stored: it lost acknowledged
-    /// entries. The leader sends them again.</summary>
+    /// entries. The leader sends them again, but treat it as an incident: until it catches up, that node's vote can
+    /// help elect a leader that lacks committed entries.</summary>
     LostEntries,
 }
 
@@ -627,7 +628,10 @@ public sealed class RaftRing : IAsyncDisposable
     {
         if (LastApplied < CommitIndex && !_disposed && Interlocked.CompareExchange(ref _applying, 1, 0) == 0)
         {
-            Volatile.Write(ref _applyWorker, Task.Run(ApplyCommittedAsync));
+            // Store the worker's task before it starts, so a stop that reads it always waits for this worker.
+            Task<Task> worker = new Task<Task>(ApplyCommittedAsync);
+            Volatile.Write(ref _applyWorker, worker.Unwrap());
+            worker.Start(TaskScheduler.Default);
         }
     }
 

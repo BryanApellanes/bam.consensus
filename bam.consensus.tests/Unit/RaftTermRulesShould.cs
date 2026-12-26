@@ -73,17 +73,23 @@ public class RaftTermRulesShould : UnitTestMenuContainer
             TickUntil(ring, () => b.Votes.Count == 1);
             b.Votes[0].Answer.SetResult(new RaftVoteResponse(1, true));
             List<Task<RaftProposalResult>> proposals = Enumerable.Range(2, 4).Select(number => ring.ProposeAsync(Bytes($"t1-{number}"))).ToList();
+            Settle(ring);
             b.Appends[0].Answer.SetResult(new RaftAppendResponse(1, true, 1));
             PendingAppend stale = b.Appends[1];
+            Settle(ring);
 
             // Term 2: c leads and replaces a's entries 2 to 5 with two of its own.
             ring.ReceiveAppendEntriesAsync(new RaftAppendRequest(2, C, 1, 1, new[] { Entry(2, 2, "c-2"), Entry(3, 2, "c-3") }, 1)).GetAwaiter().GetResult();
 
             // Term 3: a leads again, with its no-op at entry 4.
             TickUntil(ring, () => b.Votes.Count == 2);
+            Settle(ring);
             b.Votes[1].Answer.SetResult(new RaftVoteResponse(3, true));
+            WaitFor(() => ring.NodeState == RaftNodeState.Leader);
+            Settle(ring);
             long commitBefore = ring.CommitIndex;
             stale.Answer.SetResult(new RaftAppendResponse(1, true, 5));
+            Settle(ring);
             // Proposers resume on the thread pool, so give the lost ones a moment to finish.
             Task.WaitAll(proposals.Cast<Task>().ToArray(), TimeSpan.FromSeconds(3));
             return new StaleAppendOutcome(stale.Request.Term, stale.Request.Entries.Count, ring.NodeState, ring.CurrentTerm, ring.Log.LastIndex, commitBefore, ring.CommitIndex,
@@ -129,6 +135,43 @@ public class RaftTermRulesShould : UnitTestMenuContainer
     }
 
     private sealed record RefusalOutcome(long FirstPrevious, int AfterRefusal, int AfterHeartbeat, long RetryPrevious);
+
+    [UnitTest]
+    public void KeepTheElectionTimerWhenAHigherTermVoteIsRefused()
+    {
+        When.A<RaftTermRulesShould>("asks a follower one tick from its timeout for a vote in a higher term, refused for a stale log and granted for an up-to-date one", () => this, _ =>
+        {
+            RaftNodeState afterRefused = OneTickAfterVote(new RaftVoteRequest(2, B, 0, 0), out bool refusedGranted);
+            RaftNodeState afterGranted = OneTickAfterVote(new RaftVoteRequest(2, B, 1, 1), out bool grantedGranted);
+            return new TimerOutcome(refusedGranted, afterRefused, grantedGranted, afterGranted);
+        })
+        .TheTest
+        .ShouldPass<TimerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a refused vote leaves the timer running, so the next tick starts an election ({outcome.AfterRefused})", !outcome.RefusedGranted && outcome.AfterRefused == RaftNodeState.Candidate);
+            because.ItsTrue($"a granted vote restarts the timer ({outcome.AfterGranted})", outcome.GrantedGranted && outcome.AfterGranted == RaftNodeState.Follower);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static RaftNodeState OneTickAfterVote(RaftVoteRequest request, out bool granted)
+    {
+        InMemoryRaftReplicationLog log = new InMemoryRaftReplicationLog();
+        log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
+        log.AppendAsync(new[] { Entry(1, 1, "mine") }).GetAwaiter().GetResult();
+        RaftConfig config = new RaftConfig { ElectionTicksMinimum = 10, ElectionTicksMaximum = 10 };
+        RaftRing ring = new RaftRing(A, new[] { new RaftNode(B, new ScriptedClient()), new RaftNode(C, new ScriptedClient()) }, log, new ScriptedAdmission(), new RecordingState(), config, TimeProvider.System, new Random(7));
+        for (int tick = 0; tick < 9; tick++)
+        {
+            ring.TickAsync().GetAwaiter().GetResult();
+        }
+        granted = ring.ReceiveVoteRequestAsync(request).GetAwaiter().GetResult().Granted;
+        ring.TickAsync().GetAwaiter().GetResult();
+        return ring.NodeState;
+    }
+
+    private sealed record TimerOutcome(bool RefusedGranted, RaftNodeState AfterRefused, bool GrantedGranted, RaftNodeState AfterGranted);
 
     private sealed record FollowerCommitOutcome(bool Success, long CommitIndex, List<string> Applied);
 

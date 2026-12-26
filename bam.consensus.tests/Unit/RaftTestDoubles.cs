@@ -38,10 +38,14 @@ internal sealed class ScriptedClient : IRaftProtocolClient
 internal sealed class WaitingAdmission : IEntryAdmission
 {
     private readonly TaskCompletionSource<bool> _release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ManualResetEventSlim _started = new ManualResetEventSlim(false);
 
     public bool Cancelled { get; private set; }
 
     public void Release() => _release.TrySetResult(true);
+
+    /// <summary>Waits until the ring has asked about a "wait" entry.</summary>
+    public bool WaitUntilStarted(TimeSpan timeout) => _started.Wait(timeout);
 
     public Task<bool> CanAppendAsync(RaftLogEntry entry, CancellationToken cancellationToken = default) => Task.FromResult(true);
 
@@ -51,6 +55,7 @@ internal sealed class WaitingAdmission : IEntryAdmission
         {
             return true;
         }
+        _started.Set();
         try
         {
             return await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -172,6 +177,19 @@ internal static class RaftTestData
     /// <summary>A ring of a, b and c seen from a, with b and c answered by the test.</summary>
     public static RaftRing ScriptedRing(ScriptedClient b, ScriptedClient c, IRaftReplicationLog log, IReplicatedState state)
         => new RaftRing(A, new[] { new RaftNode(B, b), new RaftNode(C, c) }, log, new ScriptedAdmission(), state, new RaftConfig(), TimeProvider.System, new Random(7));
+
+    /// <summary>Waits for the ring's apply worker to finish, so the ring's lock is free and a scripted answer that
+    /// follows is handled on the test's thread before the call returns.</summary>
+    public static void Settle(RaftRing ring)
+    {
+        if (!ring.WhenAppliedAsync().Wait(TimeSpan.FromSeconds(5)))
+        {
+            throw new InvalidOperationException("The apply worker didn't finish.");
+        }
+    }
+
+    /// <summary>Waits, by wall clock, for work finishing on another thread.</summary>
+    public static bool WaitFor(Func<bool> done) => SpinWait.SpinUntil(done, TimeSpan.FromSeconds(5));
 
     public static void TickUntil(RaftRing ring, Func<bool> done, int maximum = 100)
     {
