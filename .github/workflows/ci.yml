@@ -29,15 +29,20 @@ jobs:
           ref: bamtk
           path: bamtk
           submodules: false
+          persist-credentials: false
 
       - name: Check out bam.consensus
         uses: actions/checkout@v4
         with:
           path: bamtk/submodules/bam.consensus
+          persist-credentials: false
 
       - name: Check out the framework submodules it references
         working-directory: bamtk
-        run: bash submodules/bam.consensus/build/init-framework.sh --depth 1
+        run: |
+          # bamtk's .gitmodules uses SSH URLs, and a hosted runner has no key; the framework repos are public.
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          bash submodules/bam.consensus/build/init-framework.sh --depth 1
 
       - uses: actions/setup-dotnet@v4
         with:
