@@ -1,0 +1,106 @@
+using Bam.Test;
+using static Bam.Consensus.Tests.Unit.RaftTestData;
+
+namespace Bam.Consensus.Tests.Unit;
+
+/// <summary>
+/// Directed tests for three rules the scenario tests can't reach: a follower commits only what matches its leader, and
+/// votes and append answers count only in the term they were asked in. Each test fails if its rule is removed.
+/// </summary>
+[UnitTestMenu("RaftTermRulesShould", Selector = "rtr")]
+public class RaftTermRulesShould : UnitTestMenuContainer
+{
+    [UnitTest]
+    public void CommitOnAFollowerOnlyWhatMatchesItsLeader()
+    {
+        When.A<RaftTermRulesShould>("gives a follower holding a stale tail a heartbeat that matches only its first entry and commits 3", () => this, _ =>
+        {
+            InMemoryRaftReplicationLog log = new InMemoryRaftReplicationLog();
+            log.AppendAsync(new[] { Entry(1, 1, "shared"), Entry(2, 1, "stale-2"), Entry(3, 1, "stale-3") }).GetAwaiter().GetResult();
+            RecordingState state = new RecordingState();
+            RaftRing follower = new RaftRing(A, new[] { new RaftNode(B, new ScriptedClient()), new RaftNode(C, new ScriptedClient()) }, log, new ScriptedAdmission(), state, new RaftConfig(), TimeProvider.System, new Random(7));
+            RaftAppendResponse response = follower.ReceiveAppendEntriesAsync(new RaftAppendRequest(2, B, 1, 1, Array.Empty<RaftLogEntry>(), 3)).GetAwaiter().GetResult();
+            return new FollowerCommitOutcome(response.Success, follower.CommitIndex, state.Applied);
+        })
+        .TheTest
+        .ShouldPass<FollowerCommitOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the heartbeat matches at entry 1", outcome.Success);
+            because.ItsTrue($"the follower commits only entry 1, the part known to match ({outcome.CommitIndex})", outcome.CommitIndex == 1);
+            because.ItsTrue($"its stale entries are never applied ({string.Join(",", outcome.Applied)})", outcome.Applied.SequenceEqual(new[] { "shared" }));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CountAVoteOnlyInTheTermItWasAskedFor()
+    {
+        When.A<RaftTermRulesShould>("lets a candidate time out into term 2, then delivers b's grant for term 1", () => this, _ =>
+        {
+            ScriptedClient b = new ScriptedClient();
+            ScriptedClient c = new ScriptedClient();
+            RaftRing candidate = ScriptedRing(b, c, new InMemoryRaftReplicationLog(), new RecordingState());
+            TickUntil(candidate, () => b.Votes.Count == 1);
+            TickUntil(candidate, () => b.Votes.Count == 2);
+            b.Votes[0].Answer.SetResult(new RaftVoteResponse(1, true));
+            RaftNodeState afterStale = candidate.NodeState;
+            b.Votes[1].Answer.SetResult(new RaftVoteResponse(2, true));
+            return new StaleVoteOutcome(b.Votes[0].Request.Term, b.Votes[1].Request.Term, afterStale, candidate.NodeState, candidate.CurrentTerm);
+        })
+        .TheTest
+        .ShouldPass<StaleVoteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the votes were asked for in terms 1 and 2 ({outcome.FirstTerm}, {outcome.SecondTerm})", outcome.FirstTerm == 1 && outcome.SecondTerm == 2);
+            because.ItsTrue($"a grant for term 1 doesn't make it leader in term 2 ({outcome.AfterStale})", outcome.AfterStale == RaftNodeState.Candidate);
+            because.ItsTrue($"a grant for term 2 does ({outcome.AfterCurrent}, term {outcome.Term})", outcome.AfterCurrent == RaftNodeState.Leader && outcome.Term == 2);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CountAnAppendAnswerOnlyInTheTermItWasSentIn()
+    {
+        When.A<RaftTermRulesShould>("delivers b's term-1 success for entries 2 to 5 after a's log changed and a leads term 3", () => this, _ =>
+        {
+            ScriptedClient b = new ScriptedClient();
+            ScriptedClient c = new ScriptedClient();
+            RaftRing ring = ScriptedRing(b, c, new InMemoryRaftReplicationLog(), new RecordingState());
+
+            // Term 1: a leads, stores entries 1 to 5, and sends entries 2 to 5 to b, which hasn't answered yet.
+            TickUntil(ring, () => b.Votes.Count == 1);
+            b.Votes[0].Answer.SetResult(new RaftVoteResponse(1, true));
+            List<Task<RaftProposalResult>> proposals = Enumerable.Range(2, 4).Select(number => ring.ProposeAsync(Bytes($"t1-{number}"))).ToList();
+            b.Appends[0].Answer.SetResult(new RaftAppendResponse(1, true, 1));
+            PendingAppend stale = b.Appends[1];
+
+            // Term 2: c leads and replaces a's entries 2 to 5 with two of its own.
+            ring.ReceiveAppendEntriesAsync(new RaftAppendRequest(2, C, 1, 1, new[] { Entry(2, 2, "c-2"), Entry(3, 2, "c-3") }, 1)).GetAwaiter().GetResult();
+
+            // Term 3: a leads again, with its no-op at entry 4.
+            TickUntil(ring, () => b.Votes.Count == 2);
+            b.Votes[1].Answer.SetResult(new RaftVoteResponse(3, true));
+            long commitBefore = ring.CommitIndex;
+            stale.Answer.SetResult(new RaftAppendResponse(1, true, 5));
+            return new StaleAppendOutcome(stale.Request.Term, stale.Request.Entries.Count, ring.NodeState, ring.CurrentTerm, ring.Log.LastIndex, commitBefore, ring.CommitIndex,
+                proposals.All(proposal => proposal.IsCompleted && proposal.Result is RaftProposalResult.Lost));
+        })
+        .TheTest
+        .ShouldPass<StaleAppendOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the stale append was term 1's, for four entries ({outcome.StaleTerm}, {outcome.StaleEntries})", outcome.StaleTerm == 1 && outcome.StaleEntries == 4);
+            because.ItsTrue($"a leads term 3 with its no-op at entry 4 ({outcome.State}, term {outcome.Term}, last {outcome.LastIndex})", outcome.State == RaftNodeState.Leader && outcome.Term == 3 && outcome.LastIndex == 4);
+            because.ItsTrue("term 1's proposals were reported lost when c replaced them", outcome.ProposalsLost);
+            because.ItsTrue($"the term-1 answer commits nothing: b never stored term 3's entry 4 ({outcome.CommitBefore} → {outcome.CommitAfter})", outcome.CommitBefore == 1 && outcome.CommitAfter == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record FollowerCommitOutcome(bool Success, long CommitIndex, List<string> Applied);
+
+    private sealed record StaleVoteOutcome(long FirstTerm, long SecondTerm, RaftNodeState AfterStale, RaftNodeState AfterCurrent, long Term);
+
+    private sealed record StaleAppendOutcome(long StaleTerm, int StaleEntries, RaftNodeState State, long Term, long LastIndex, long CommitBefore, long CommitAfter, bool ProposalsLost);
+}

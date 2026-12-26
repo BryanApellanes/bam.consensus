@@ -166,6 +166,7 @@ internal sealed class SimulatedCluster : IDisposable
     private readonly string _root;
     private readonly Dictionary<RaftNodeIdentifier, RaftRing> _rings = new Dictionary<RaftNodeIdentifier, RaftRing>();
     private readonly Dictionary<RaftNodeIdentifier, RecordingState> _states = new Dictionary<RaftNodeIdentifier, RecordingState>();
+    private readonly Dictionary<RaftNodeIdentifier, RaftReplicationLog> _logs = new Dictionary<RaftNodeIdentifier, RaftReplicationLog>();
     private readonly Dictionary<long, RaftNodeIdentifier> _leadersByTerm = new Dictionary<long, RaftNodeIdentifier>();
     private readonly Dictionary<long, string> _committed = new Dictionary<long, string>();
     private readonly Random _random;
@@ -188,6 +189,8 @@ internal sealed class SimulatedCluster : IDisposable
 
     public List<string> Violations { get; } = new List<string>();
 
+    public List<RaftFaultEventArgs> Faults { get; } = new List<RaftFaultEventArgs>();
+
     public int Steps { get; private set; }
 
     public IReadOnlyDictionary<long, string> Committed => _committed;
@@ -205,9 +208,18 @@ internal sealed class SimulatedCluster : IDisposable
     public void Crash(RaftNodeIdentifier node)
     {
         _rings[node].DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _logs[node].Dispose();
         _rings.Remove(node);
         _states.Remove(node);
+        _logs.Remove(node);
         Network.Unregister(node);
+    }
+
+    /// <summary>Crashes the node and deletes its log, as a lost disk would: it comes back knowing nothing.</summary>
+    public void Wipe(RaftNodeIdentifier node)
+    {
+        Crash(node);
+        Directory.Delete(Path.Combine(_root, node.Name), true);
     }
 
     public void Restart(RaftNodeIdentifier node) => Start(node);
@@ -284,7 +296,12 @@ internal sealed class SimulatedCluster : IDisposable
         {
             ring.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+        foreach (RaftReplicationLog log in _logs.Values)
+        {
+            log.Dispose();
+        }
         _rings.Clear();
+        _logs.Clear();
         try
         {
             Directory.Delete(_root, true);
@@ -298,9 +315,12 @@ internal sealed class SimulatedCluster : IDisposable
     {
         RecordingState state = new RecordingState();
         RaftConfig config = new RaftConfig { ElectionTicksMinimum = 10, ElectionTicksMaximum = 20, HeartbeatTicks = 2, MaximumEntriesPerAppend = 4 };
+        RaftReplicationLog log = new RaftReplicationLog(Path.Combine(_root, node.Name));
         RaftRing ring = new RaftRing(node, Nodes.Where(other => other != node).Select(other => new RaftNode(other, Network.ClientFor(node, other))),
-            new RaftReplicationLog(Path.Combine(_root, node.Name)), new ScriptedAdmission(), state, config, TimeProvider.System, new Random(_random.Next()));
+            log, new ScriptedAdmission(), state, config, TimeProvider.System, new Random(_random.Next()));
+        ring.Faulted += (sender, fault) => Faults.Add(fault);
         _rings[node] = ring;
+        _logs[node] = log;
         _states[node] = state;
         Network.Register(ring);
     }

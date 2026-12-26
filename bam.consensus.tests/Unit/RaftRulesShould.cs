@@ -208,9 +208,9 @@ public class RaftRulesShould : UnitTestMenuContainer
         {
             RaftReplicationRules rules = new RaftReplicationRules();
             InMemoryRaftReplicationLog log = LogOf(1, 2);
-            long oldOnly = rules.AdvanceCommit(1, new long[] { 2, 2, 1, 1, 1 }, 4, log);
+            long oldOnly = rules.AdvanceCommit(1, new long[] { 2, 2, 2, 1, 1 }, 4, log);
             log.AppendAsync(new[] { Entry(3, 4) }).GetAwaiter().GetResult();
-            long notYet = rules.AdvanceCommit(1, new long[] { 3, 3, 1, 1, 1 }, 4, log);
+            long notYet = rules.AdvanceCommit(1, new long[] { 3, 3, 2, 1, 1 }, 4, log);
             long through = rules.AdvanceCommit(1, new long[] { 3, 3, 3, 1, 1 }, 4, log);
             return new CommitOutcome(oldOnly, notYet, through);
         })
@@ -218,7 +218,7 @@ public class RaftRulesShould : UnitTestMenuContainer
         .ShouldPass<CommitOutcome>((because, outcome) =>
         {
             because.ItsTrue($"a majority holding only an earlier term's entry doesn't commit it ({outcome.OldOnly})", outcome.OldOnly == 1);
-            because.ItsTrue($"a current-term entry on a minority commits nothing ({outcome.NotYet})", outcome.NotYet == 1);
+            because.ItsTrue($"a current-term entry on a minority commits nothing, though an earlier one is on a majority ({outcome.NotYet})", outcome.NotYet == 1);
             because.ItsTrue($"once a majority holds the current-term entry, it and everything before it commit ({outcome.Through})", outcome.Through == 3);
         })
         .SoBeHappy()
@@ -233,20 +233,36 @@ public class RaftRulesShould : UnitTestMenuContainer
             string folder = Path.Combine(Path.GetTempPath(), "bam-raft-log-" + Guid.NewGuid().ToString("N"));
             try
             {
-                RaftReplicationLog log = new RaftReplicationLog(folder);
-                log.SaveElectionAsync(new RaftLeaderElection(3, new RaftVote(3, B))).GetAwaiter().GetResult();
-                log.AppendAsync(new[] { Entry(1, 1, "one"), Entry(2, 2, "two"), Entry(3, 3, "three") }).GetAwaiter().GetResult();
-                log.TruncateFromAsync(3).GetAwaiter().GetResult();
-                RaftReplicationLog reopened = new RaftReplicationLog(folder);
-                string entries = Path.Combine(folder, "entries.log");
-                File.AppendAllText(entries, "torn");
-                RaftReplicationLog torn = new RaftReplicationLog(folder);
-                bool refusedGap = Throws(() => torn.AppendAsync(new[] { Entry(5, 3, "gap") }).GetAwaiter().GetResult());
-                bool refusedTermBack = Throws(() => torn.SaveElectionAsync(new RaftLeaderElection(2, null)).GetAwaiter().GetResult());
-                torn.AppendAsync(new[] { Entry(3, 3, "after") }).GetAwaiter().GetResult();
-                RaftReplicationLog last = new RaftReplicationLog(folder);
-                return new LogOutcome(reopened.Election, reopened.LastIndex, reopened.LastTerm, Encoding.UTF8.GetString(reopened.EntryAt(2)!.Payload),
-                    torn.DroppedTornRecord, last.LastIndex, Encoding.UTF8.GetString(last.EntryAt(3)!.Payload), refusedGap, refusedTermBack);
+                using (RaftReplicationLog log = new RaftReplicationLog(folder))
+                {
+                    log.SaveElectionAsync(new RaftLeaderElection(3, new RaftVote(3, B))).GetAwaiter().GetResult();
+                    log.AppendAsync(new[] { Entry(1, 1, "one"), Entry(2, 2, "two"), Entry(3, 3, "three") }).GetAwaiter().GetResult();
+                    log.TruncateFromAsync(3).GetAwaiter().GetResult();
+                }
+                RaftLeaderElection election;
+                long lastIndex;
+                long lastTerm;
+                string second;
+                using (RaftReplicationLog reopened = new RaftReplicationLog(folder))
+                {
+                    election = reopened.Election;
+                    lastIndex = reopened.LastIndex;
+                    lastTerm = reopened.LastTerm;
+                    second = Encoding.UTF8.GetString(reopened.EntryAt(2)!.Payload);
+                }
+                File.AppendAllText(Path.Combine(folder, "entries.log"), "torn");
+                bool droppedTorn;
+                bool refusedGap;
+                bool refusedTermBack;
+                using (RaftReplicationLog torn = new RaftReplicationLog(folder))
+                {
+                    droppedTorn = torn.DroppedTornRecord;
+                    refusedGap = Throws(() => torn.AppendAsync(new[] { Entry(5, 3, "gap") }).GetAwaiter().GetResult());
+                    refusedTermBack = Throws(() => torn.SaveElectionAsync(new RaftLeaderElection(2, null)).GetAwaiter().GetResult());
+                    torn.AppendAsync(new[] { Entry(3, 3, "after") }).GetAwaiter().GetResult();
+                }
+                using RaftReplicationLog last = new RaftReplicationLog(folder);
+                return new LogOutcome(election, lastIndex, lastTerm, second, droppedTorn, last.LastIndex, Encoding.UTF8.GetString(last.EntryAt(3)!.Payload), refusedGap, refusedTermBack);
             }
             finally
             {

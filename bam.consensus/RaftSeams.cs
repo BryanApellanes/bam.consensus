@@ -88,14 +88,16 @@ public interface IRaftProtocolClient
 
 /// <summary>
 /// Decides whether an entry may be appended and whether it may be applied. This is where write authorization joins
-/// Raft (bamtk#524); the ring asks before it appends a proposal, and every node asks again before it applies.
+/// Raft (bamtk#524); the ring asks before it appends a proposal, and every node asks again before it applies. The ring
+/// never holds its lock while it asks, so a check may wait without stopping votes or heartbeats.
 /// </summary>
 public interface IEntryAdmission
 {
     /// <summary>
-    /// Whether the leader may append this proposal.
+    /// Whether the leader may append this proposal. A throw fails the proposal and nothing is appended.
     /// </summary>
-    /// <param name="entry">The entry the leader would append.</param>
+    /// <param name="entry">The entry the leader would append. Its index is provisional: another proposal may take it
+    /// while the check runs, and the entry is then appended at the next index.</param>
     /// <param name="cancellationToken">Cancels the check.</param>
     /// <returns>True to append it.</returns>
     Task<bool> CanAppendAsync(RaftLogEntry entry, CancellationToken cancellationToken = default);
@@ -103,17 +105,21 @@ public interface IEntryAdmission
     /// <summary>
     /// Whether this node may apply a committed entry. An entry refused here is recorded as refused and changes nothing,
     /// on every node alike, so the answer must depend only on the entry and on replicated state, never on the local
-    /// clock or the node.
+    /// clock or the node. The check may wait, for example for a directory version this node hasn't applied yet; nothing
+    /// after the entry is applied until it answers. A throw is reported through <see cref="RaftRing.Faulted"/> and the
+    /// entry is asked about again on the next tick.
     /// </summary>
     /// <param name="entry">The committed entry.</param>
-    /// <param name="cancellationToken">Cancels the check.</param>
+    /// <param name="cancellationToken">Cancelled when the ring stops.</param>
     /// <returns>True to apply it.</returns>
     Task<bool> CanApplyAsync(RaftLogEntry entry, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
 /// The consumer's state and its fixed rules. Entries are applied in log order, from the first, each time a node starts,
-/// so the state must be one that can be rebuilt from the log.
+/// so the state must be one that can be rebuilt from the log. Both methods run on one worker, outside the ring's lock,
+/// never two at once. A throw from either is reported through <see cref="RaftRing.Faulted"/> and the same entry is
+/// tried again on the next tick, so <see cref="Apply"/> must change all of the state or none of it.
 /// </summary>
 public interface IReplicatedState
 {

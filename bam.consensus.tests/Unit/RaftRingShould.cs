@@ -220,6 +220,52 @@ public class RaftRingShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void RepairAFollowerThatLostItsDiskWithoutFloodingIt()
+    {
+        When.A<RaftRingShould>("wipes a follower's log after five proposals and restarts it, for rings of 3, 4 and 5", () => this, _ =>
+        {
+            List<RepairOutcome> outcomes = new List<RepairOutcome>();
+            foreach (int size in new[] { 3, 4, 5 })
+            {
+                using SimulatedCluster cluster = new SimulatedCluster(size, 600 + size);
+                RaftRing leader = cluster.ElectLeader();
+                List<RaftProposalResult> results = Enumerable.Range(1, 5).Select(number => cluster.Propose($"kept-{number}")).ToList();
+                cluster.Run(20);
+                RaftNodeIdentifier follower = cluster.Nodes.First(node => node != cluster.Leader!.LocalNode);
+                cluster.Wipe(follower);
+                cluster.Restart(follower);
+                int deliveredBefore = cluster.Network.Delivered;
+                const int steps = 100;
+                cluster.Run(steps);
+                int delivered = cluster.Network.Delivered - deliveredBefore;
+                List<string> expected = Enumerable.Range(1, 5).Select(number => $"kept-{number}").ToList();
+                outcomes.Add(new RepairOutcome(size, cluster.Violations, results.All(result => result is RaftProposalResult.Applied),
+                    cluster.Applied(follower).SequenceEqual(expected), cluster.Faults.Any(fault => fault.Stage == RaftFaultStage.LostEntries),
+                    delivered, steps * size * size));
+            }
+            return new RepairRunOutcome(outcomes);
+        })
+        .TheTest
+        .ShouldPass<RepairRunOutcome>((because, outcome) =>
+        {
+            foreach (RepairOutcome size in outcome.Sizes)
+            {
+                because.ItsTrue($"{size.Size} nodes: safety holds ({string.Join("; ", size.Violations)})", size.Violations.Count == 0);
+                because.ItsTrue($"{size.Size} nodes: the proposals were applied", size.Proposed);
+                because.ItsTrue($"{size.Size} nodes: the wiped follower is sent every entry again and applies them", size.Repaired);
+                because.ItsTrue($"{size.Size} nodes: the leader reports that the follower lost entries it had stored", size.Reported);
+                because.ItsTrue($"{size.Size} nodes: messages stay bounded ({size.Delivered} delivered, at most {size.Bound})", size.Delivered <= size.Bound);
+            }
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record RepairOutcome(int Size, List<string> Violations, bool Proposed, bool Repaired, bool Reported, int Delivered, int Bound);
+
+    private sealed record RepairRunOutcome(List<RepairOutcome> Sizes);
+
     private sealed record SizeOutcome(int Size, List<string> Violations, bool Proposed, bool Converged);
 
     private sealed record RingOutcome(List<SizeOutcome> Sizes)
