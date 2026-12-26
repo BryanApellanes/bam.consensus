@@ -97,7 +97,7 @@ internal sealed class SimulatedNetwork
             {
                 response = await receive(_rings[to]).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException)
+            catch (Exception exception) when (exception is ObjectDisposedException or OperationCanceledException)
             {
                 Lost();
                 return;
@@ -126,11 +126,13 @@ internal sealed class SimulatedNetwork
             _to = to;
         }
 
+        // The sender's token stays with the sender, as on a real network: a message from a node that has since
+        // stopped can still arrive, and the receiver must handle it.
         public Task<RaftVoteResponse> RequestVoteAsync(RaftVoteRequest request, CancellationToken cancellationToken = default)
-            => _network.Exchange(_from, _to, ring => ring.ReceiveVoteRequestAsync(request, cancellationToken));
+            => _network.Exchange(_from, _to, ring => ring.ReceiveVoteRequestAsync(request));
 
         public Task<RaftAppendResponse> AppendEntriesAsync(RaftAppendRequest request, CancellationToken cancellationToken = default)
-            => _network.Exchange(_from, _to, ring => ring.ReceiveAppendEntriesAsync(request, cancellationToken));
+            => _network.Exchange(_from, _to, ring => ring.ReceiveAppendEntriesAsync(request));
     }
 }
 
