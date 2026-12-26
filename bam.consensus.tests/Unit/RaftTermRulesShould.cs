@@ -84,6 +84,8 @@ public class RaftTermRulesShould : UnitTestMenuContainer
             b.Votes[1].Answer.SetResult(new RaftVoteResponse(3, true));
             long commitBefore = ring.CommitIndex;
             stale.Answer.SetResult(new RaftAppendResponse(1, true, 5));
+            // Proposers resume on the thread pool, so give the lost ones a moment to finish.
+            Task.WaitAll(proposals.Cast<Task>().ToArray(), TimeSpan.FromSeconds(3));
             return new StaleAppendOutcome(stale.Request.Term, stale.Request.Entries.Count, ring.NodeState, ring.CurrentTerm, ring.Log.LastIndex, commitBefore, ring.CommitIndex,
                 proposals.All(proposal => proposal.IsCompleted && proposal.Result is RaftProposalResult.Lost));
         })
