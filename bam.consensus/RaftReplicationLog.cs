@@ -183,7 +183,10 @@ public sealed class InMemoryRaftReplicationLog : RaftLogBase
 /// </para>
 /// <para>
 /// On opening, an incomplete final record, the only damage a crash can leave, is dropped: it was never acknowledged.
-/// Any other damage stops the open with <see cref="InvalidDataException"/>, rather than lose entries that were.
+/// Any other damage stops the open with <see cref="InvalidDataException"/>, rather than lose entries that were. So
+/// does election state a crash can't explain: both slots damaged, the file missing beside entries, or a stored term
+/// older than the last entry's; opening with term 0 there could let the node vote twice in a term. If removing entries
+/// fails part-way, the log refuses further writes until it is reopened.
 /// Writes are synchronous, so a ring on a simulated network stays on one thread.
 /// </para>
 /// </summary>
@@ -191,7 +194,7 @@ public sealed class RaftReplicationLog : RaftLogBase
 {
     private const string ElectionFile = "election.bin";
     private const string EntriesFile = "entries.log";
-    private const int SlotBytes = 2048;
+    private const int SlotBytes = 4096;
     private const int SlotHeaderBytes = 8 + 8 + 1 + 4;
     private const int MaximumNameBytes = 1024;
     private const int HeaderBytes = 4 + 8 + 8 + 8 + 4;
@@ -203,6 +206,7 @@ public sealed class RaftReplicationLog : RaftLogBase
     private readonly int _maximumPayloadBytes;
     private long _goodLength;
     private long _sequence;
+    private bool _failed;
 
     /// <summary>
     /// Opens the log in <paramref name="directory"/>, creating it if needed, and reads back what it holds.
@@ -243,6 +247,10 @@ public sealed class RaftReplicationLog : RaftLogBase
         {
             if (_election.Length == 0)
             {
+                if (_entries.Length > 0)
+                {
+                    throw new InvalidDataException($"{electionPath} is missing or empty beside existing entries; the node's term and vote are lost.");
+                }
                 _election.SetLength(2 * SlotBytes);
                 _election.Flush(true);
             }
@@ -256,6 +264,10 @@ public sealed class RaftReplicationLog : RaftLogBase
             }
             RaftLeaderElection election = ReadElection(electionPath);
             List<RaftLogEntry> entries = ReadEntries(entriesPath, out bool torn);
+            if (entries.Count > 0 && entries[^1].Term > election.Term)
+            {
+                throw new InvalidDataException($"{electionPath} holds term {election.Term}, older than entry {entries.Count}'s term {entries[^1].Term}.");
+            }
             if (torn)
             {
                 _entries.SetLength(_goodLength);
@@ -279,12 +291,17 @@ public sealed class RaftReplicationLog : RaftLogBase
     /// written and before the flush, as a full disk would.</summary>
     internal int? FailAfterRecords { get; set; }
 
+    /// <summary>For tests: make the next truncation fail with <see cref="IOException"/> after the file is shortened
+    /// and before the flush.</summary>
+    internal bool FailNextTruncate { get; set; }
+
     /// <inheritdoc />
     protected override int MaximumPayloadBytes => _maximumPayloadBytes;
 
     /// <inheritdoc />
     protected override void WriteElection(RaftLeaderElection election)
     {
+        ThrowIfFailed();
         byte[] name = election.Vote == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(election.Vote.Candidate.Name);
         if (name.Length > MaximumNameBytes)
         {
@@ -308,6 +325,7 @@ public sealed class RaftReplicationLog : RaftLogBase
     /// <inheritdoc />
     protected override void WriteEntries(IReadOnlyList<RaftLogEntry> entries)
     {
+        ThrowIfFailed();
         // Start at the end of the last good record: whatever a failed write left after it is overwritten.
         _entries.SetLength(_goodLength);
         _entries.Position = _goodLength;
@@ -336,9 +354,24 @@ public sealed class RaftReplicationLog : RaftLogBase
     /// <inheritdoc />
     protected override void TruncateEntries(long index)
     {
+        ThrowIfFailed();
         long length = _offsets[(int)(index - 1)];
-        _entries.SetLength(length);
-        _entries.Flush(true);
+        try
+        {
+            _entries.SetLength(length);
+            if (FailNextTruncate)
+            {
+                FailNextTruncate = false;
+                throw new IOException("Simulated truncation failure.");
+            }
+            _entries.Flush(true);
+        }
+        catch
+        {
+            // The file may already be shorter than the log in memory; a later append would leave a gap.
+            _failed = true;
+            throw;
+        }
         _offsets.RemoveRange((int)(index - 1), _offsets.Count - (int)(index - 1));
         _goodLength = length;
     }
@@ -350,6 +383,14 @@ public sealed class RaftReplicationLog : RaftLogBase
         {
             _election.Dispose();
             _entries.Dispose();
+        }
+    }
+
+    private void ThrowIfFailed()
+    {
+        if (_failed)
+        {
+            throw new IOException("A truncation failed part-way; reopen the log before writing again.");
         }
     }
 
@@ -387,9 +428,15 @@ public sealed class RaftReplicationLog : RaftLogBase
         }
         RaftLeaderElection election = RaftLeaderElection.Initial;
         long best = 0;
+        int blank = 0;
         for (int slot = 0; slot < 2; slot++)
         {
             ReadOnlySpan<byte> bytes = file.AsSpan(slot * SlotBytes, SlotBytes);
+            if (bytes.IndexOfAnyExcept((byte)0) < 0)
+            {
+                blank++;
+                continue;
+            }
             long sequence = BinaryPrimitives.ReadInt64BigEndian(bytes[..8]);
             int nameLength = BinaryPrimitives.ReadInt32BigEndian(bytes.Slice(17, 4));
             if (sequence <= best || nameLength < 0 || nameLength > MaximumNameBytes)
@@ -405,6 +452,12 @@ public sealed class RaftReplicationLog : RaftLogBase
             RaftVote? vote = bytes[16] == 1 ? new RaftVote(term, new RaftNodeIdentifier(Encoding.UTF8.GetString(bytes.Slice(SlotHeaderBytes, nameLength)))) : null;
             election = new RaftLeaderElection(term, vote);
             best = sequence;
+        }
+        // One blank slot beside a damaged one is the very first write, torn; its reply was never sent. Two damaged
+        // slots can't come from a crash.
+        if (best == 0 && blank == 0)
+        {
+            throw new InvalidDataException($"{path} has no readable slot; the node's term and vote are lost.");
         }
         _sequence = best;
         return election;

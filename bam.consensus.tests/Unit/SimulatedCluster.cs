@@ -231,6 +231,11 @@ internal sealed class SimulatedCluster : IDisposable
             ring.TickAsync().GetAwaiter().GetResult();
         }
         Network.Step();
+        // Apply runs on the thread pool; wait for it so each step's outcome doesn't depend on thread timing.
+        foreach (RaftRing ring in _rings.Values.ToList())
+        {
+            ring.WhenAppliedAsync().GetAwaiter().GetResult();
+        }
         Steps++;
         Check();
     }
@@ -318,7 +323,13 @@ internal sealed class SimulatedCluster : IDisposable
         RaftReplicationLog log = new RaftReplicationLog(Path.Combine(_root, node.Name));
         RaftRing ring = new RaftRing(node, Nodes.Where(other => other != node).Select(other => new RaftNode(other, Network.ClientFor(node, other))),
             log, new ScriptedAdmission(), state, config, TimeProvider.System, new Random(_random.Next()));
-        ring.Faulted += (sender, fault) => Faults.Add(fault);
+        ring.Faulted += (sender, fault) =>
+        {
+            lock (Faults)
+            {
+                Faults.Add(fault);
+            }
+        };
         _rings[node] = ring;
         _logs[node] = log;
         _states[node] = state;

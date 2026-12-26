@@ -83,6 +83,78 @@ internal sealed class FlakyState : IReplicatedState
     }
 }
 
+/// <summary>Admits everything once <see cref="Release"/> is called; until then the append check waits.</summary>
+internal sealed class HeldAppendAdmission : IEntryAdmission
+{
+    private readonly TaskCompletionSource<bool> _release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void Release() => _release.TrySetResult(true);
+
+    public Task<bool> CanAppendAsync(RaftLogEntry entry, CancellationToken cancellationToken = default) => _release.Task.WaitAsync(cancellationToken);
+
+    public Task<bool> CanApplyAsync(RaftLogEntry entry, CancellationToken cancellationToken = default) => Task.FromResult(true);
+}
+
+/// <summary>Records what it applies; <see cref="Apply"/> blocks its thread until <see cref="Release"/>, as slow
+/// synchronous consumer code would.</summary>
+internal sealed class BlockingState : IReplicatedState
+{
+    private readonly ManualResetEventSlim _release = new ManualResetEventSlim(false);
+    private readonly ManualResetEventSlim _entered = new ManualResetEventSlim(false);
+
+    public List<string> Applied { get; } = new List<string>();
+
+    public bool Finished { get; private set; }
+
+    public void Release() => _release.Set();
+
+    public bool WaitUntilEntered(TimeSpan timeout) => _entered.Wait(timeout);
+
+    public bool Validate(RaftLogEntry entry) => true;
+
+    public void Apply(RaftLogEntry entry)
+    {
+        _entered.Set();
+        _release.Wait(TimeSpan.FromSeconds(20));
+        Applied.Add(Encoding.UTF8.GetString(entry.Payload));
+        Finished = true;
+    }
+}
+
+/// <summary>An in-memory log whose next append fails when asked, as a full disk would.</summary>
+internal sealed class FailingLog : IRaftReplicationLog
+{
+    private readonly InMemoryRaftReplicationLog _inner = new InMemoryRaftReplicationLog();
+
+    public bool FailNextAppend { get; set; }
+
+    public RaftLeaderElection Election => _inner.Election;
+
+    public long LastIndex => _inner.LastIndex;
+
+    public long LastTerm => _inner.LastTerm;
+
+    public RaftLogEntry? EntryAt(long index) => _inner.EntryAt(index);
+
+    public long TermAt(long index) => _inner.TermAt(index);
+
+    public IReadOnlyList<RaftLogEntry> EntriesFrom(long index, int maximum) => _inner.EntriesFrom(index, maximum);
+
+    public Task SaveElectionAsync(RaftLeaderElection election, CancellationToken cancellationToken = default) => _inner.SaveElectionAsync(election, cancellationToken);
+
+    public Task AppendAsync(IReadOnlyList<RaftLogEntry> entries, CancellationToken cancellationToken = default)
+    {
+        if (FailNextAppend)
+        {
+            FailNextAppend = false;
+            throw new IOException("The disk is full.");
+        }
+        return _inner.AppendAsync(entries, cancellationToken);
+    }
+
+    public Task TruncateFromAsync(long index, CancellationToken cancellationToken = default) => _inner.TruncateFromAsync(index, cancellationToken);
+}
+
 internal static class RaftTestData
 {
     public static readonly RaftNodeIdentifier A = new RaftNodeIdentifier("a");

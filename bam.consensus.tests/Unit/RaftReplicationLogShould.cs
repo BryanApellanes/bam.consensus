@@ -44,6 +44,7 @@ public class RaftReplicationLogShould : UnitTestMenuContainer
             long lastAfterFailure;
             using (RaftReplicationLog log = new RaftReplicationLog(folder))
             {
+                log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
                 log.AppendAsync(new[] { Entry(1, 1, "one") }).GetAwaiter().GetResult();
                 log.FailAfterRecords = 1;
                 failed = Fails<IOException>(() => log.AppendAsync(new[] { Entry(2, 1, "two"), Entry(3, 1, "three") }).GetAwaiter().GetResult());
@@ -139,6 +140,7 @@ public class RaftReplicationLogShould : UnitTestMenuContainer
             bool refused;
             using (RaftReplicationLog log = new RaftReplicationLog(folder, 16))
             {
+                log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
                 refused = Fails<InvalidOperationException>(() => log.AppendAsync(new[] { new RaftLogEntry(1, 1, DateTimeOffset.UnixEpoch, new byte[17]) }).GetAwaiter().GetResult());
                 log.AppendAsync(new[] { new RaftLogEntry(1, 1, DateTimeOffset.UnixEpoch, new byte[16]) }).GetAwaiter().GetResult();
             }
@@ -150,6 +152,138 @@ public class RaftReplicationLogShould : UnitTestMenuContainer
         {
             because.ItsTrue("an entry over the limit is refused before anything is written", outcome.Refused);
             because.ItsTrue($"an entry at the limit is stored and reopens ({outcome.LastIndex})", outcome.LastIndex == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToOpenWhenBothVoteSlotsAreDamaged()
+    {
+        When.A<RaftReplicationLogShould>("stores two votes, damages both slots, and reopens; then tears a first-ever vote", () => this, _ =>
+        {
+            bool refused = InFolder(folder =>
+            {
+                using (RaftReplicationLog log = new RaftReplicationLog(folder))
+                {
+                    log.SaveElectionAsync(new RaftLeaderElection(5, new RaftVote(5, B))).GetAwaiter().GetResult();
+                    log.SaveElectionAsync(new RaftLeaderElection(6, new RaftVote(6, B))).GetAwaiter().GetResult();
+                }
+                string path = Path.Combine(folder, "election.bin");
+                byte[] file = File.ReadAllBytes(path);
+                file[22] ^= 0xFF;
+                file[4096 + 22] ^= 0xFF;
+                File.WriteAllBytes(path, file);
+                return Fails<InvalidDataException>(() => new RaftReplicationLog(folder).Dispose());
+            });
+            RaftLeaderElection afterFirstTorn = InFolder(folder =>
+            {
+                using (RaftReplicationLog log = new RaftReplicationLog(folder))
+                {
+                    log.SaveElectionAsync(new RaftLeaderElection(1, new RaftVote(1, B))).GetAwaiter().GetResult();
+                }
+                string path = Path.Combine(folder, "election.bin");
+                byte[] file = File.ReadAllBytes(path);
+                file[4096 + 22] ^= 0xFF;
+                File.WriteAllBytes(path, file);
+                using RaftReplicationLog reopened = new RaftReplicationLog(folder);
+                return reopened.Election;
+            });
+            return new DamagedVoteOutcome(refused, afterFirstTorn);
+        })
+        .TheTest
+        .ShouldPass<DamagedVoteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("two damaged slots stop the open, so the node can't vote again in term 6", outcome.Refused);
+            because.ItsTrue($"a torn first-ever vote beside a blank slot opens with no vote, since its reply was never sent ({outcome.AfterFirstTorn})", outcome.AfterFirstTorn == RaftLeaderElection.Initial);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToOpenWhenTheVoteFileCantMatchTheEntries()
+    {
+        When.A<RaftReplicationLogShould>("deletes election.bin beside entries, then stores a term older than the last entry's", () => this, _ =>
+        {
+            bool missing = InFolder(folder =>
+            {
+                WriteThree(folder);
+                File.Delete(Path.Combine(folder, "election.bin"));
+                return Fails<InvalidDataException>(() => new RaftReplicationLog(folder).Dispose());
+            });
+            bool older = InFolder(folder =>
+            {
+                using (RaftReplicationLog log = new RaftReplicationLog(folder))
+                {
+                    log.SaveElectionAsync(new RaftLeaderElection(2, null)).GetAwaiter().GetResult();
+                    log.AppendAsync(new[] { Entry(1, 3, "from-term-3") }).GetAwaiter().GetResult();
+                }
+                return Fails<InvalidDataException>(() => new RaftReplicationLog(folder).Dispose());
+            });
+            return new MismatchOutcome(missing, older);
+        })
+        .TheTest
+        .ShouldPass<MismatchOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("a missing vote file beside entries stops the open", outcome.Missing);
+            because.ItsTrue("a stored term older than the last entry's stops the open", outcome.Older);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseToOpenWithALowerPayloadLimitThanItsRecords()
+    {
+        When.A<RaftReplicationLogShould>("stores a 100-byte payload, then reopens with a 16-byte limit", () => this, _ => InFolder(folder =>
+        {
+            using (RaftReplicationLog log = new RaftReplicationLog(folder))
+            {
+                log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
+                log.AppendAsync(new[] { new RaftLogEntry(1, 1, DateTimeOffset.UnixEpoch, new byte[100]) }).GetAwaiter().GetResult();
+            }
+            long length = new FileInfo(Path.Combine(folder, "entries.log")).Length;
+            bool refused = Fails<InvalidDataException>(() => new RaftReplicationLog(folder, 16).Dispose());
+            using RaftReplicationLog reopened = new RaftReplicationLog(folder);
+            return new LowerLimitOutcome(refused, new FileInfo(Path.Combine(folder, "entries.log")).Length == length, reopened.LastIndex);
+        }))
+        .TheTest
+        .ShouldPass<LowerLimitOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("a record over the new limit stops the open rather than being dropped as torn", outcome.Refused);
+            because.ItsTrue("the file is left whole, and reopens with the old limit", outcome.FileKept && outcome.LastIndex == 1);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RefuseWritesAfterAFailedTruncate()
+    {
+        When.A<RaftReplicationLogShould>("fails a truncation after the file is shortened, then appends", () => this, _ => InFolder(folder =>
+        {
+            bool truncateFailed;
+            bool appendRefused;
+            bool voteRefused;
+            using (RaftReplicationLog log = new RaftReplicationLog(folder))
+            {
+                log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
+                log.AppendAsync(new[] { Entry(1, 1, "one"), Entry(2, 1, "two"), Entry(3, 1, "three") }).GetAwaiter().GetResult();
+                log.FailNextTruncate = true;
+                truncateFailed = Fails<IOException>(() => log.TruncateFromAsync(2).GetAwaiter().GetResult());
+                appendRefused = Fails<IOException>(() => log.AppendAsync(new[] { Entry(4, 1, "four") }).GetAwaiter().GetResult());
+                voteRefused = Fails<IOException>(() => log.SaveElectionAsync(new RaftLeaderElection(2, null)).GetAwaiter().GetResult());
+            }
+            using RaftReplicationLog reopened = new RaftReplicationLog(folder);
+            return new FailedTruncateOutcome(truncateFailed, appendRefused, voteRefused, Payloads(reopened));
+        }))
+        .TheTest
+        .ShouldPass<FailedTruncateOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the truncation reports its failure", outcome.TruncateFailed);
+            because.ItsTrue("later writes are refused until the log is reopened", outcome.AppendRefused && outcome.VoteRefused);
+            because.ItsTrue($"reopening finds a readable log ({string.Join(",", outcome.Payloads)})", outcome.Payloads.SequenceEqual(new[] { "one" }));
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -171,6 +305,7 @@ public class RaftReplicationLogShould : UnitTestMenuContainer
     private static void WriteThree(string folder)
     {
         using RaftReplicationLog log = new RaftReplicationLog(folder);
+        log.SaveElectionAsync(new RaftLeaderElection(1, null)).GetAwaiter().GetResult();
         log.AppendAsync(new[] { Entry(1, 1, "one"), Entry(2, 1, "two"), Entry(3, 1, "three") }).GetAwaiter().GetResult();
     }
 
@@ -190,6 +325,14 @@ public class RaftReplicationLogShould : UnitTestMenuContainer
             return true;
         }
     }
+
+    private sealed record DamagedVoteOutcome(bool Refused, RaftLeaderElection AfterFirstTorn);
+
+    private sealed record MismatchOutcome(bool Missing, bool Older);
+
+    private sealed record LowerLimitOutcome(bool Refused, bool FileKept, long LastIndex);
+
+    private sealed record FailedTruncateOutcome(bool TruncateFailed, bool AppendRefused, bool VoteRefused, List<string> Payloads);
 
     private sealed record LockOutcome(bool Refused, RaftLeaderElection Election);
 

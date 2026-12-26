@@ -20,6 +20,7 @@ public class RaftTermRulesShould : UnitTestMenuContainer
             RecordingState state = new RecordingState();
             RaftRing follower = new RaftRing(A, new[] { new RaftNode(B, new ScriptedClient()), new RaftNode(C, new ScriptedClient()) }, log, new ScriptedAdmission(), state, new RaftConfig(), TimeProvider.System, new Random(7));
             RaftAppendResponse response = follower.ReceiveAppendEntriesAsync(new RaftAppendRequest(2, B, 1, 1, Array.Empty<RaftLogEntry>(), 3)).GetAwaiter().GetResult();
+            follower.WhenAppliedAsync().GetAwaiter().GetResult();
             return new FollowerCommitOutcome(response.Success, follower.CommitIndex, state.Applied);
         })
         .TheTest
@@ -97,6 +98,35 @@ public class RaftTermRulesShould : UnitTestMenuContainer
         .SoBeHappy()
         .UnlessItFailed();
     }
+
+    [UnitTest]
+    public void WaitForTheHeartbeatWhenARefusalCantMoveNext()
+    {
+        When.A<RaftTermRulesShould>("has b refuse the leader's first append at entry 0, which can't move next any lower", () => this, _ =>
+        {
+            ScriptedClient b = new ScriptedClient();
+            ScriptedClient c = new ScriptedClient();
+            RaftRing ring = ScriptedRing(b, c, new InMemoryRaftReplicationLog(), new RecordingState());
+            TickUntil(ring, () => b.Votes.Count == 1);
+            b.Votes[0].Answer.SetResult(new RaftVoteResponse(1, true));
+            long firstPrevious = b.Appends[0].Request.PrevLogIndex;
+            b.Appends[0].Answer.SetResult(new RaftAppendResponse(1, false, 0));
+            int afterRefusal = b.Appends.Count;
+            TickUntil(ring, () => b.Appends.Count > afterRefusal, 10);
+            return new RefusalOutcome(firstPrevious, afterRefusal, b.Appends.Count, b.Appends[^1].Request.PrevLogIndex);
+        })
+        .TheTest
+        .ShouldPass<RefusalOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the first append was from entry 0 ({outcome.FirstPrevious})", outcome.FirstPrevious == 0);
+            because.ItsTrue($"the refusal sends nothing at once ({outcome.AfterRefusal} sent)", outcome.AfterRefusal == 1);
+            because.ItsTrue($"the next heartbeat tries again ({outcome.AfterHeartbeat} sent, from entry {outcome.RetryPrevious})", outcome.AfterHeartbeat == 2 && outcome.RetryPrevious == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record RefusalOutcome(long FirstPrevious, int AfterRefusal, int AfterHeartbeat, long RetryPrevious);
 
     private sealed record FollowerCommitOutcome(bool Success, long CommitIndex, List<string> Applied);
 

@@ -101,6 +101,7 @@ public sealed class RaftRing : IAsyncDisposable
     private readonly Dictionary<long, TaskCompletionSource<RaftProposalResult>> _pending = new Dictionary<long, TaskCompletionSource<RaftProposalResult>>();
     private readonly CancellationTokenSource _stopping = new CancellationTokenSource();
     private ITimer? _timer;
+    private Task _applyWorker = Task.CompletedTask;
     private int _electionElapsed;
     private int _electionTimeout;
     private int _heartbeatElapsed;
@@ -363,7 +364,15 @@ public sealed class RaftRing : IAsyncDisposable
         {
             _gate.Release();
         }
+        // An Apply already running finishes before the ring counts as stopped, so the caller can release the state.
+        await WhenAppliedAsync().ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// For tests and shutdown: completes when the apply worker, if running, has stopped.
+    /// </summary>
+    /// <returns>A task that never faults.</returns>
+    internal Task WhenAppliedAsync() => Volatile.Read(ref _applyWorker);
 
     private async Task<RaftAppendResponse> AcceptAppendAsync(RaftAppendRequest request, CancellationToken cancellationToken)
     {
@@ -476,7 +485,19 @@ public sealed class RaftRing : IAsyncDisposable
             _matchIndex[node.Identifier] = 0;
         }
         // The paper's section 8: a no-op of the new term lets entries of earlier terms be committed through it.
-        await _log.AppendAsync(new[] { new RaftLogEntry(_log.LastIndex + 1, CurrentTerm, _clock.GetUtcNow(), Array.Empty<byte>()) }).ConfigureAwait(false);
+        try
+        {
+            await _log.AppendAsync(new[] { new RaftLogEntry(_log.LastIndex + 1, CurrentTerm, _clock.GetUtcNow(), Array.Empty<byte>()) }).ConfigureAwait(false);
+        }
+        catch
+        {
+            // A leader without its no-op can't commit anything; step aside and let a later election try again.
+            NodeState = RaftNodeState.Follower;
+            Leader = null;
+            _votes.Clear();
+            ResetElectionTimer();
+            throw;
+        }
         AdvanceCommit();
         SendAppends();
     }
@@ -600,17 +621,17 @@ public sealed class RaftRing : IAsyncDisposable
         }
     }
 
-    /// <summary>Starts the apply worker unless it is running. Call it without holding the lock.</summary>
+    /// <summary>Starts the apply worker on the thread pool unless it is running, so neither the lock nor the caller,
+    /// such as a follower answering its leader, waits for admission or consumer code.</summary>
     private void KickApply()
     {
         if (LastApplied < CommitIndex && !_disposed && Interlocked.CompareExchange(ref _applying, 1, 0) == 0)
         {
-            _ = ApplyCommittedAsync();
+            Volatile.Write(ref _applyWorker, Task.Run(ApplyCommittedAsync));
         }
     }
 
-    /// <summary>Applies committed entries in order without holding the lock. Runs synchronously when admission and
-    /// state answer synchronously, so a simulated ring stays deterministic.</summary>
+    /// <summary>Applies committed entries in order, one at a time, without holding the lock.</summary>
     private async Task ApplyCommittedAsync()
     {
         try
@@ -667,11 +688,15 @@ public sealed class RaftRing : IAsyncDisposable
         catch (Exception exception)
         {
             Faulted?.Invoke(this, new RaftFaultEventArgs(RaftFaultStage.Background, null, exception));
+            return;
         }
         finally
         {
             Volatile.Write(ref _applying, 0);
         }
+        // Reached only when the worker caught up: a commit that arrived as it was finishing would otherwise wait for
+        // the next tick. A fault or cancellation returns above and waits for the next tick instead of looping.
+        KickApply();
     }
 
     private async Task RunInBackgroundAsync(Func<Task> work)
