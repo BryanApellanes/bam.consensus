@@ -12,6 +12,6 @@ The Raft port and write authorization for bamtk, from the Agent-Evaluated Raft d
 
 ## Building
 
-This repository builds as a bamtk submodule at `submodules/bam.consensus`: the tests reference `bam.test` and `bam.console` as sibling submodules. From a bamtk checkout, `bash run-tests.sh` runs these tests with the rest. Outside one, follow `.github/workflows/ci.yml`: check bamtk out, put this repository at `submodules/bam.consensus`, run `bash submodules/bam.consensus/build/init-framework.sh`, then build `bam.consensus.tests` and run it with `--ut`.
+This repository builds as a bamtk submodule at `submodules/bam.consensus`: the tests reference `bam.test` and `bam.console` as sibling submodules. From a bamtk checkout, `bash run-tests.sh` runs these tests with the rest. CI (`.github/workflows/ci.yml`) uses bamtk's shared `framework-test.yml`, which rebuilds that layout from the commits bamtk records.
 
 Work branch and default branch: `bam_consensus`. Every change goes through a pull request.

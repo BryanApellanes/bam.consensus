@@ -1,61 +1,19 @@
-# Builds bam.consensus inside a bamtk checkout and runs its unit tests. Like bam.maui's workflows, it checks bamtk out,
-# puts this repository at submodules/bam.consensus and initializes only the framework submodules the projects here
-# reference (build/init-framework.sh). Public repository, so GitHub-hosted runners.
-name: ci
+name: CI
+
+# Builds bam.consensus against the sibling commits bamtk records and runs its tests with bamtk's shared
+# framework-test workflow (bamtk#168). It pins its actions, fetches only the siblings the build references, and fails
+# a test run whose summary is missing, reports a failure or reports no passing test. GitHub-hosted runners only:
+# bam.consensus is public, so a fork's pull request must never reach a self-hosted runner.
 
 on:
-  push:
-    branches: [ "bam_consensus" ]
   pull_request:
-    branches: [ "bam_consensus" ]
-  workflow_dispatch:
+    branches: [bam_consensus]
+  push:
+    branches: [bam_consensus]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Check out bamtk
-        uses: actions/checkout@v4
-        with:
-          repository: BryanApellanes/bamtk
-          ref: bamtk
-          path: bamtk
-          submodules: false
-          persist-credentials: false
-
-      - name: Check out bam.consensus
-        uses: actions/checkout@v4
-        with:
-          path: bamtk/submodules/bam.consensus
-          persist-credentials: false
-
-      - name: Check out the framework submodules it references
-        working-directory: bamtk
-        run: |
-          # bamtk's .gitmodules uses SSH URLs, and a hosted runner has no key; the framework repos are public.
-          git config --global url."https://github.com/".insteadOf "git@github.com:"
-          bash submodules/bam.consensus/build/init-framework.sh --depth 1
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Build
-        working-directory: bamtk/submodules/bam.consensus
-        run: dotnet build bam.consensus.tests/bam.consensus.tests.csproj -c Debug -nologo
-
-      - name: Unit tests
-        working-directory: bamtk/submodules/bam.consensus
-        run: |
-          out=$(find "$HOME/.bam/build" bam.consensus.tests/bin -name bam.consensus.tests.dll -path '*Debug*' 2>/dev/null | head -1)
-          [ -n "$out" ] || { echo "::error::couldn't find the built bam.consensus.tests.dll"; exit 1; }
-          echo "running $out"
-          dotnet "$out" --ut
+  test:
+    uses: BryanApellanes/bamtk/.github/workflows/framework-test.yml@bamtk

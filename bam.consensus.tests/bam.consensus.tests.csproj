@@ -15,4 +15,10 @@
       <ProjectReference Include="..\bam.consensus.authorization\bam.consensus.authorization.csproj" />
     </ItemGroup>
 
+    <!-- The library project files, copied next to the tests so ConsensusLayoutShould can check what they declare. -->
+    <ItemGroup>
+      <None Include="..\bam.consensus\bam.consensus.csproj" Link="layout\bam.consensus.csproj" CopyToOutputDirectory="PreserveNewest" />
+      <None Include="..\bam.consensus.authorization\bam.consensus.authorization.csproj" Link="layout\bam.consensus.authorization.csproj" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
 </Project>
